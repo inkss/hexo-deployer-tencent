@@ -6,7 +6,10 @@ const os = require('os');
 const crypto = require('crypto');
 
 const deployer = require('../lib/deployer');
-const { _validateConfig, _calculateMD5, _getFiles, _withRetry, _buildPurgeUrls } = deployer;
+const {
+  _validateConfig, _calculateMD5, _getFiles, _withRetry, _buildPurgeUrls,
+  _getRemoteMd5, _main, _purgeEdgeOneCache, _isSameOrSubdomain, _findEdgeOneZone
+} = deployer;
 
 // ============================================================
 // 测试工具：创建临时目录和文件
@@ -568,5 +571,326 @@ describe('path traversal protection', () => {
     const filePath = '/etc/passwd';
     const key = path.relative(baseDir, filePath).replace(/\\/g, '/');
     assert.ok(key.startsWith('..') || path.isAbsolute(key));
+  });
+});
+
+// ============================================================
+// D8: 配置校验边界加固
+// ============================================================
+
+describe('validateConfig - 边界加固', () => {
+
+  it('cdn_domains 非数组时返回 null 而不是抛异常', () => {
+    const hexo = makeHexo({ ...VALID_CONFIG, cdn_domains: 'https://example.com' });
+    assert.equal(_validateConfig(hexo), null);
+  });
+
+  it('cdn_domains 元素非对象时返回 null', () => {
+    const hexo = makeHexo({ ...VALID_CONFIG, cdn_domains: ['https://example.com'] });
+    assert.equal(_validateConfig(hexo), null);
+  });
+
+  it('ignore_paths 元素非字符串时返回 null', () => {
+    const hexo = makeHexo({
+      ...VALID_CONFIG,
+      cdn_domains: [{ domain: 'https://example.com', ignore_paths: [123] }]
+    });
+    assert.equal(_validateConfig(hexo), null);
+  });
+
+  it('concurrency 非数字时返回 null', () => {
+    const hexo = makeHexo({ ...VALID_CONFIG, concurrency: 'abc' });
+    assert.equal(_validateConfig(hexo), null);
+  });
+
+  it('必填项非字符串时返回 null', () => {
+    const hexo = makeHexo({ ...VALID_CONFIG, bucket: 123 });
+    assert.equal(_validateConfig(hexo), null);
+  });
+
+  it('带端口和尾斜杠的域名合法', () => {
+    const result = _validateConfig(makeHexo({
+      ...VALID_CONFIG,
+      cdn_domains: [{ domain: 'https://example.com:8080/' }]
+    }));
+    assert.notEqual(result, null);
+    assert.equal(result.cdnDomains[0].domain, 'https://example.com:8080/');
+  });
+});
+
+// ============================================================
+// D9: getFiles 忽略符号链接
+// ============================================================
+
+describe('getFiles - 符号链接', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = createTempDir();
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('跳过指向目录外的链接和循环链接', async () => {
+    createFile(tmpDir, 'real.txt', 'x');
+    createFile(tmpDir, 'sub/nested.txt', 'y');
+    fs.symlinkSync(path.join(tmpDir, 'real.txt'), path.join(tmpDir, 'link.txt'));
+    fs.symlinkSync(tmpDir, path.join(tmpDir, 'loop'));
+
+    const files = await _getFiles(tmpDir);
+    assert.equal(files.length, 2);
+    assert.ok(files.some(f => f.endsWith('real.txt')));
+    assert.ok(files.some(f => f.endsWith('nested.txt')));
+  });
+});
+
+// ============================================================
+// D10: 重试与 URL 编码
+// ============================================================
+
+describe('withRetry - 区分可重试错误', () => {
+  it('4xx 错误立即失败，不重试', async () => {
+    let attempts = 0;
+    await assert.rejects(
+      () => _withRetry(async () => {
+        attempts++;
+        throw Object.assign(new Error('bad request'), { statusCode: 400 });
+      }, { retries: 3, factor: 1, minTimeout: 1 }),
+      /bad request/
+    );
+    assert.equal(attempts, 1);
+  });
+
+  it('429 错误仍然重试', async () => {
+    let attempts = 0;
+    const result = await _withRetry(async () => {
+      attempts++;
+      if (attempts === 1) throw Object.assign(new Error('rate limited'), { statusCode: 429 });
+      return 'ok';
+    }, { retries: 2, factor: 1, minTimeout: 1 });
+    assert.equal(result, 'ok');
+    assert.equal(attempts, 2);
+  });
+});
+
+describe('buildPurgeUrls - 特殊字符编码', () => {
+  it('文件名中的 # ? % 被正确编码', () => {
+    const config = {
+      cdnDomains: [{ domain: 'https://example.com', ignorePaths: [], ignoreExtensions: [] }],
+      refreshIndexPage: false
+    };
+    const urls = _buildPurgeUrls(['a#b.html', 'a?b=c.html', '100%.txt'], config);
+    assert.deepEqual(urls, [
+      'https://example.com/a%23b.html',
+      'https://example.com/a%3Fb%3Dc.html',
+      'https://example.com/100%25.txt'
+    ]);
+  });
+});
+
+// ============================================================
+// D11: 远程 MD5 比对与主流程保护
+// ============================================================
+
+describe('getRemoteMd5', () => {
+  it('优先使用自定义元数据', () => {
+    const md5 = 'a'.repeat(32);
+    assert.equal(_getRemoteMd5({ ETag: `"${'b'.repeat(32)}"`, headers: { 'x-cos-meta-md5': md5 } }), md5);
+  });
+
+  it('老对象回退到简单上传的 ETag', () => {
+    const md5 = 'a'.repeat(32);
+    assert.equal(_getRemoteMd5({ ETag: `"${md5}"` }), md5);
+  });
+
+  it('分片上传 ETag 不作为 MD5', () => {
+    assert.equal(_getRemoteMd5({ ETag: '"abc-2"' }), undefined);
+  });
+});
+
+describe('main - 安全与去重', () => {
+  let tmpDir;
+  let baseConfig;
+
+  beforeEach(() => {
+    tmpDir = createTempDir();
+    baseConfig = {
+      bucket: 'test-123',
+      region: 'ap-guangzhou',
+      concurrency: 2,
+      cache_type: 'cdn',
+      cdnDomains: [],
+      refreshIndexPage: false,
+      removeRemoteFiles: false,
+      enableLog: false,
+      uploadDir: tmpDir
+    };
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('本地目录为空时拒绝清理远程文件', async () => {
+    const cos = {
+      getBucket: async () => { throw new Error('不应列出远程文件'); },
+      deleteMultipleObject: async () => { throw new Error('不应删除'); }
+    };
+    await assert.rejects(
+      () => _main({ ...baseConfig, removeRemoteFiles: true }, { cos }),
+      /本地上传目录为空/
+    );
+  });
+
+  it('元数据 MD5 一致则跳过上传', async () => {
+    createFile(tmpDir, 'index.html', 'hello');
+    const md5 = crypto.createHash('md5').update('hello').digest('hex');
+    let uploaded = false;
+    const cos = {
+      headObject: async () => ({ ETag: '"multipart-3"', headers: { 'x-cos-meta-md5': md5 } }),
+      putObject: async () => { uploaded = true; }
+    };
+    await _main(baseConfig, { cos });
+    assert.equal(uploaded, false);
+  });
+
+  it('分片 ETag 不一致时上传并写入 MD5 元数据', async () => {
+    createFile(tmpDir, 'index.html', 'hello');
+    const md5 = crypto.createHash('md5').update('hello').digest('hex');
+    let uploadedParams;
+    const cos = {
+      headObject: async () => ({ ETag: '"multipart-3"' }),
+      putObject: async (params) => {
+        uploadedParams = params;
+        await new Promise((resolve, reject) => {
+          params.Body.on('data', () => {});
+          params.Body.on('end', resolve);
+          params.Body.on('error', reject);
+        });
+      }
+    };
+    await _main(baseConfig, { cos });
+    assert.equal(uploadedParams.Key, 'index.html');
+    assert.equal(uploadedParams.Headers['x-cos-meta-md5'], md5);
+  });
+});
+
+describe('部署入口错误传播', () => {
+  it('配置校验失败时向 Hexo 抛出错误', async () => {
+    await assert.rejects(
+      () => deployer.call({ config: { deploy: {} }, base_dir: '/tmp/test-hexo' }),
+      /部署配置校验失败/
+    );
+  });
+});
+
+// ============================================================
+// D12: EdgeOne Zone 匹配与刷新
+// ============================================================
+
+describe('EdgeOne 站点匹配', () => {
+  const zones = [
+    { ZoneId: 'zone-root', ZoneName: 'example.com' },
+    { ZoneId: 'zone-www', ZoneName: 'www.example.com' },
+    { ZoneId: 'zone-other', ZoneName: 'notexample.com' }
+  ];
+
+  it('精确/子域匹配，避免后缀误配', () => {
+    assert.equal(_isSameOrSubdomain('example.com', 'example.com'), true);
+    assert.equal(_isSameOrSubdomain('a.b.example.com', 'example.com'), true);
+    assert.equal(_isSameOrSubdomain('notexample.com', 'example.com'), false);
+    assert.equal(_isSameOrSubdomain('example.com.cn', 'example.com'), false);
+  });
+
+  it('匹配最长站点名', () => {
+    assert.equal(_findEdgeOneZone(zones, 'www.example.com').ZoneId, 'zone-www');
+    assert.equal(_findEdgeOneZone(zones, 'blog.example.com').ZoneId, 'zone-root');
+    assert.equal(_findEdgeOneZone(zones, 'unknown.org'), undefined);
+  });
+});
+
+const makeEdgeOne = ({ zones, dailyAvailable = 10000, fail = false } = {}) => {
+  const calls = [];
+  const client = {
+    calls,
+    async request(action, params) {
+      calls.push({ action, params });
+      if (action === 'DescribeZones') {
+        const offset = params.Offset || 0;
+        const limit = params.Limit || 100;
+        return { Zones: zones.slice(offset, offset + limit), TotalCount: zones.length };
+      }
+      if (action === 'DescribeContentQuota') {
+        return {
+          PurgeQuota: [
+            { Type: 'purge_url', Batch: 1000, Daily: 10000, DailyAvailable: dailyAvailable },
+            { Type: 'purge_host', Batch: 1000, Daily: 1000, DailyAvailable: 1000 }
+          ]
+        };
+      }
+      if (action === 'CreatePurgeTask') {
+        if (fail) throw Object.assign(new Error('purge failed'), { statusCode: 400 });
+        return { TaskId: 'task-1' };
+      }
+      throw new Error(`unexpected action: ${action}`);
+    }
+  };
+  return client;
+};
+
+const EDGEONE_CONFIG = { enableLog: false };
+
+describe('purgeEdgeOneCache', () => {
+  const zones = [
+    { ZoneId: 'zone-root', ZoneName: 'example.com' },
+    { ZoneId: 'zone-other', ZoneName: 'notexample.com' }
+  ];
+
+  it('不同站点的 URL 提交到各自 ZoneId', async () => {
+    const client = makeEdgeOne({ zones });
+    const urls = ['https://www.example.com/a.html', 'https://notexample.com/b.html'];
+    const count = await _purgeEdgeOneCache(client, EDGEONE_CONFIG, urls);
+    assert.equal(count, 2);
+    const tasks = client.calls.filter(c => c.action === 'CreatePurgeTask');
+    assert.equal(tasks.length, 2);
+    assert.equal(tasks[0].params.ZoneId, 'zone-root');
+    assert.deepEqual(tasks[0].params.Targets, ['https://www.example.com/a.html']);
+    assert.equal(tasks[1].params.ZoneId, 'zone-other');
+    assert.deepEqual(tasks[1].params.Targets, ['https://notexample.com/b.html']);
+  });
+
+  it('站点超过单页上限时拉取全部分页', async () => {
+    const manyZones = Array.from({ length: 101 }, (_, i) => ({
+      ZoneId: `zone-${i}`,
+      ZoneName: `site${i}.example.com`
+    }));
+    const client = makeEdgeOne({ zones: manyZones });
+    await _purgeEdgeOneCache(client, EDGEONE_CONFIG, ['https://site100.example.com/a.html']);
+    const zoneCalls = client.calls.filter(c => c.action === 'DescribeZones');
+    assert.equal(zoneCalls.length, 2);
+    assert.equal(zoneCalls[1].params.Offset, 100);
+    const task = client.calls.find(c => c.action === 'CreatePurgeTask');
+    assert.equal(task.params.ZoneId, 'zone-100');
+  });
+
+  it('URL 数超过剩余配额时回退为 Hostname 刷新', async () => {
+    const client = makeEdgeOne({ zones, dailyAvailable: 0 });
+    const urls = ['https://www.example.com/a.html', 'https://www.example.com/b.html'];
+    const count = await _purgeEdgeOneCache(client, EDGEONE_CONFIG, urls);
+    assert.equal(count, 1);
+    const task = client.calls.find(c => c.action === 'CreatePurgeTask');
+    assert.equal(task.params.Type, 'purge_host');
+    assert.equal(task.params.Method, 'invalidate');
+    assert.deepEqual(task.params.Targets, ['www.example.com']);
+  });
+
+  it('刷新任务失败时抛出错误，不再静默成功', async () => {
+    const client = makeEdgeOne({ zones, fail: true });
+    await assert.rejects(
+      () => _purgeEdgeOneCache(client, EDGEONE_CONFIG, ['https://www.example.com/a.html']),
+      /EdgeOne 缓存刷新未完成/
+    );
   });
 });

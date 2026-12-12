@@ -87,7 +87,8 @@ deploy:
 
 - 默认行为是上传变更文件但不删除远程文件、不刷新缓存。
 - `cdn` 按 URL 刷新；`edgeone` 免费版配额不足时按 Hostname 刷新[^3]，其它按 URL 刷新。
-- `refresh_index_page` 不影响根目录 `index.html`（始终刷新为 `/index.html`）。
+- `refresh_index_page` 开启时，`*/index.html` 均转换为 `*/` 进行刷新；根目录 `index.html` 转换为 `/`（自 v1.2.2 起）。
+- `remove_remote_files` 开启时，若本地上传目录为空（如 `hexo generate` 失败），部署会中止并拒绝清理远程文件。
 
 ## 工作流程
 
